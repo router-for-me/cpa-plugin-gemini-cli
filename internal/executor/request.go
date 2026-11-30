@@ -73,10 +73,38 @@ func BuildRequestInput(storageJSON []byte, metadata map[string]any, attributes m
 }
 
 func geminiCLIRequestBody(model string, payload []byte) []byte {
-	if gjson.GetBytes(payload, "request").Exists() {
+	request := gjson.GetBytes(payload, "request")
+	if request.Exists() && (request.Get("contents").Exists() || !gjson.GetBytes(payload, "contents").Exists()) {
 		return compat.NormalizeRequest(append([]byte(nil), payload...))
 	}
-	return compat.WrapRequest(model, payload)
+	if !request.Exists() {
+		return compat.WrapRequest(model, payload)
+	}
+	// thinking 处理器会在包装之前写入 request.generationConfig，导致正文仍在顶层。
+	// 这种「包装了一半」的请求要先包装正文，再把已有的 request 字段合并回去。
+	body := compat.WrapRequest(model, deletePath(append([]byte(nil), payload...), "request"))
+	return mergeJSONObject(body, "request", request)
+}
+
+// mergeJSONObject 把 src 的字段逐层合并到 body 的 prefix 路径下，同名的叶子字段以 src 为准
+func mergeJSONObject(body []byte, prefix string, src gjson.Result) []byte {
+	src.ForEach(func(key, value gjson.Result) bool {
+		path := prefix + "." + escapePathKey(key.String())
+		if value.IsObject() && gjson.GetBytes(body, path).IsObject() {
+			body = mergeJSONObject(body, path, value)
+			return true
+		}
+		if updated, err := sjson.SetRawBytes(body, path, []byte(value.Raw)); err == nil {
+			body = updated
+		}
+		return true
+	})
+	return body
+}
+
+func escapePathKey(key string) string {
+	replacer := strings.NewReplacer(".", "\\.", "*", "\\*", "?", "\\?")
+	return replacer.Replace(key)
 }
 
 func accessTokenFromStorage(storageJSON []byte) (string, error) {
